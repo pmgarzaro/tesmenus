@@ -464,7 +464,7 @@ describe("MCP tools", () => {
     // Only the given fields change.
     const renamed = await call("update_recipe", { recipe_id: id, name: "Gratin de pommes de terre", fridge_days: null, notes: null });
     expect(renamed.isError).toBe(false);
-    expect(renamed.data).toMatchObject({ id, name: "Gratin de pommes de terre", base_servings: 4, tags: ["vege"] });
+    expect(renamed.data).toMatchObject({ id, name: "Gratin de pommes de terre", base_servings: 4, tags: ["végé"] });
     let stored = getRecipe(householdId, id)!;
     expect(stored).toMatchObject({ fridgeDays: null, notes: null, servings: 4 });
     expect(stored.ingredients).toHaveLength(2);
