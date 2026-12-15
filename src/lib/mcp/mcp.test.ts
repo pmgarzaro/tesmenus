@@ -184,6 +184,7 @@ describe("MCP tools", () => {
         "log_meal",
         "search_recipes",
         "create_recipe",
+        "update_recipe",
         "create_meal_plan",
         "set_planned_meal",
         "get_shopping_list",
@@ -443,6 +444,68 @@ describe("MCP tools", () => {
       text: expect.stringMatching(/Unité inconnue/),
     });
     expect((await call("create_recipe", { name: "Y", servings: 2, ingredients: [] })).isError).toBe(true);
+  });
+
+  it("updates recipes of the household", async () => {
+    const created = await call("create_recipe", {
+      name: "Gratin test",
+      servings: 4,
+      tags: ["végé"],
+      notes: "Bien doré",
+      fridge_days: 3,
+      ingredients: [
+        { amount: 1, unit: "kg", name: "pommes de terre" },
+        { amount: 20, unit: "cl", name: "crème" },
+      ],
+      steps: ["Préchauffer le four à 180 °C.", "Cuire 45 min."],
+    });
+    const id = created.data.id;
+
+    // Only the given fields change.
+    const renamed = await call("update_recipe", { recipe_id: id, name: "Gratin de pommes de terre", fridge_days: null, notes: null });
+    expect(renamed.isError).toBe(false);
+    expect(renamed.data).toMatchObject({ id, name: "Gratin de pommes de terre", base_servings: 4, tags: ["vege"] });
+    let stored = getRecipe(householdId, id)!;
+    expect(stored).toMatchObject({ fridgeDays: null, notes: null, servings: 4 });
+    expect(stored.ingredients).toHaveLength(2);
+    expect(stored.steps).toHaveLength(2);
+    expect(stored.steps[0]).toMatchObject({ equipment: "four", temperature: 180 });
+
+    // Lists are replaced as a whole.
+    const edited = await call("update_recipe", {
+      recipe_id: id,
+      servings: 6,
+      ingredients: [
+        { amount: 1.5, unit: "kg", name: "pommes de terre" },
+        { amount: 30, unit: "cl", name: "crème" },
+        { amount: 1, unit: "gousse", name: "ail" },
+      ],
+      steps: ["Frotter le plat à l'ail.", "Cuire au four à 180 °C 50 min."],
+    });
+    expect(edited.isError).toBe(false);
+    stored = getRecipe(householdId, id)!;
+    expect(stored.servings).toBe(6);
+    expect(stored.ingredients.map((i) => [i.quantity, i.unit, i.label])).toEqual([
+      [1.5, "kg", "pommes de terre"],
+      [30, "cl", "crème"],
+      [1, "gousse", "ail"],
+    ]);
+    expect(stored.steps[1]).toMatchObject({ durationMinutes: 50, temperature: 180 });
+
+    expect(await call("update_recipe", { recipe_id: id, name: "gratin DAUPHINOIS" })).toMatchObject({
+      isError: true,
+      text: expect.stringMatching(/s'appelle déjà/),
+    });
+    expect(await call("update_recipe", { recipe_id: id, ingredients: [{ amount: 1, unit: "poignée", name: "x" }] })).toMatchObject({
+      isError: true,
+      text: expect.stringMatching(/Unité inconnue/),
+    });
+    const other = getDb().select().from(schema.recipes).all().find((r) => r.householdId !== householdId)!.id;
+    expect(await call("update_recipe", { recipe_id: other, name: "Piratage" })).toMatchObject({
+      isError: true,
+      text: expect.stringMatching(/introuvable/),
+    });
+    expect(getRecipe(householdId, id)!.title).toBe("Gratin de pommes de terre");
   });
 
   it("keeps the food journal and reports the day against targets", async () => {

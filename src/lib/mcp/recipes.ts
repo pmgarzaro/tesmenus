@@ -7,7 +7,7 @@ import { AISLES, MEAL_TYPES, STEP_TYPES, type UNITS } from "@/db/schema";
 import { JournalError, type Owner } from "@/lib/journal/repo";
 import { type RecipeInput, recipeInputSchema } from "@/lib/recipes/input";
 import { fold } from "@/lib/recipes/normalize";
-import { createRecipe } from "@/lib/recipes/repo";
+import { createRecipe, getRecipe, toInput, updateRecipe } from "@/lib/recipes/repo";
 import { guessStep } from "@/lib/recipes/steps";
 
 type Unit = (typeof UNITS)[number];
@@ -92,12 +92,39 @@ type Args = z.infer<z.ZodObject<typeof createRecipeShape>>;
 type Step = RecipeInput["steps"][number];
 
 /** Marinade as a resting step (the batch-cooking planner schedules it), unless one already says so. */
-function withMarinade(a: Args, steps: Step[]): Step[] {
-  if (!a.marinade_min || steps.some((s) => s.type === "repos" && /marin/i.test(s.text) && s.durationMinutes)) return steps;
-  const step: Step = { text: `Laisser mariner ${a.marinade_min} min.`, durationMinutes: a.marinade_min, type: "repos", equipment: null, temperature: null };
+function withMarinade(marinadeMin: number | undefined, steps: Step[]): Step[] {
+  if (!marinadeMin || steps.some((s) => s.type === "repos" && /marin/i.test(s.text) && s.durationMinutes)) return steps;
+  const step: Step = { text: `Laisser mariner ${marinadeMin} min.`, durationMinutes: marinadeMin, type: "repos", equipment: null, temperature: null };
   // After the step that prepares the marinade if there is one, else first.
   const i = steps.findIndex((s) => /marin/i.test(s.text));
   return i >= 0 ? [...steps.slice(0, i + 1), step, ...steps.slice(i + 1)] : [step, ...steps];
+}
+
+function toIngredients(list: Args["ingredients"]): RecipeInput["ingredients"] {
+  return list.map((i) => {
+    const quantity = i.amount ?? null;
+    return {
+      quantity,
+      unit: quantity === null ? null : parseUnit(i.unit),
+      label: i.name,
+      aisle: i.aisle ?? null,
+      optional: i.optional ?? false,
+    };
+  });
+}
+
+function toSteps(list: NonNullable<Args["steps"]>): Step[] {
+  return list.map((s) => {
+    const step = typeof s === "string" ? { text: s } : s;
+    const guess = guessStep(step.text);
+    return {
+      text: step.text,
+      durationMinutes: step.duration_min !== undefined ? step.duration_min : guess.durationMinutes,
+      type: step.type ?? guess.type,
+      equipment: step.equipment !== undefined ? step.equipment : guess.equipment,
+      temperature: step.temperature !== undefined ? step.temperature : guess.temperature,
+    };
+  });
 }
 
 export function toRecipeInput(a: Args): RecipeInput {
@@ -113,41 +140,27 @@ export function toRecipeInput(a: Args): RecipeInput {
     notes: a.notes?.trim() || null,
     fridgeDays: a.fridge_days ?? null,
     freezable: a.freezable ?? false,
-    ingredients: a.ingredients.map((i) => {
-      const quantity = i.amount ?? null;
-      return {
-        quantity,
-        unit: quantity === null ? null : parseUnit(i.unit),
-        label: i.name,
-        aisle: i.aisle ?? null,
-        optional: i.optional ?? false,
-      };
-    }),
-    steps: withMarinade(a, (a.steps ?? []).map((s) => {
-      const step = typeof s === "string" ? { text: s } : s;
-      const guess = guessStep(step.text);
-      return {
-        text: step.text,
-        durationMinutes: step.duration_min !== undefined ? step.duration_min : guess.durationMinutes,
-        type: step.type ?? guess.type,
-        equipment: step.equipment !== undefined ? step.equipment : guess.equipment,
-        temperature: step.temperature !== undefined ? step.temperature : guess.temperature,
-      };
-    })),
+    ingredients: toIngredients(a.ingredients),
+    steps: withMarinade(a.marinade_min, toSteps(a.steps ?? [])),
   };
   return recipeInputSchema.parse(input);
+}
+
+/** Another recipe of the household with the same title (accents and case ignored). */
+function sameTitle(owner: Owner, title: string, exceptId?: number) {
+  return getDb()
+    .select({ id: schema.recipes.id, title: schema.recipes.title })
+    .from(schema.recipes)
+    .where(and(eq(schema.recipes.householdId, owner.householdId)))
+    .all()
+    .find((r) => r.id !== exceptId && fold(r.title) === fold(title));
 }
 
 /** Creates the recipe in the user's household; refuses a duplicate title unless asked. */
 export function createRecipeFromMcp(owner: Owner, a: Args): number {
   const input = toRecipeInput(a);
   if (!a.allow_duplicate) {
-    const same = getDb()
-      .select({ id: schema.recipes.id, title: schema.recipes.title })
-      .from(schema.recipes)
-      .where(and(eq(schema.recipes.householdId, owner.householdId)))
-      .all()
-      .find((r) => fold(r.title) === fold(input.title));
+    const same = sameTitle(owner, input.title);
     if (same) {
       throw new JournalError(
         `Une recette « ${same.title} » existe déjà (id ${same.id}). Utilise get_recipe, ou allow_duplicate: true pour en créer une autre.`,
@@ -155,4 +168,47 @@ export function createRecipeFromMcp(owner: Owner, a: Args): number {
     }
   }
   return createRecipe(owner.householdId, input, "manuel");
+}
+
+const { allow_duplicate: _ignored, ...editable } = createRecipeShape;
+
+export const updateRecipeShape = {
+  recipe_id: z.number().int().positive().describe("Identifiant de la recette (voir search_recipes)"),
+  ...Object.fromEntries(Object.entries(editable).map(([k, v]) => [k, v.optional()])) as {
+    [K in keyof typeof editable]: z.ZodOptional<(typeof editable)[K]>;
+  },
+};
+
+type UpdateArgs = z.infer<z.ZodObject<typeof updateRecipeShape>>;
+
+/**
+ * Updates an existing recipe of the household: only the fields given change,
+ * null clears an optional field. `ingredients` and `steps` replace the whole list.
+ */
+export function updateRecipeFromMcp(owner: Owner, a: UpdateArgs): number {
+  const current = getRecipe(owner.householdId, a.recipe_id);
+  if (!current) throw new JournalError(`Recette ${a.recipe_id} introuvable`);
+  const base = toInput(current);
+  const text = (v: string | null | undefined, old: string | null) => (v === undefined ? old : v?.trim() || null);
+  const keep = <T>(v: T | undefined, old: T) => (v === undefined ? old : v);
+  const steps = a.steps !== undefined ? toSteps(a.steps) : base.steps;
+  const input = recipeInputSchema.parse({
+    title: a.name !== undefined ? a.name.trim() : base.title,
+    description: text(a.description, base.description),
+    servings: keep(a.servings, base.servings),
+    prepMinutes: keep(a.prep_min, base.prepMinutes),
+    cookMinutes: keep(a.cook_min, base.cookMinutes),
+    mealType: keep(a.meal_type, base.mealType),
+    tags: keep(a.tags, base.tags),
+    sourceUrl: text(a.source_url, base.sourceUrl),
+    notes: text(a.notes, base.notes),
+    fridgeDays: keep(a.fridge_days, base.fridgeDays),
+    freezable: keep(a.freezable, base.freezable),
+    ingredients: a.ingredients !== undefined ? toIngredients(a.ingredients) : base.ingredients,
+    steps: withMarinade(a.marinade_min, steps),
+  });
+  const same = sameTitle(owner, input.title, a.recipe_id);
+  if (same) throw new JournalError(`Une autre recette s'appelle déjà « ${same.title} » (id ${same.id}).`);
+  if (!updateRecipe(owner.householdId, a.recipe_id, input)) throw new JournalError(`Recette ${a.recipe_id} introuvable`);
+  return a.recipe_id;
 }

@@ -19,19 +19,19 @@ import { addDays, today } from "@/lib/planning/dates";
 import { MEASURES } from "@/lib/body/measures";
 import { STOCK_LOCATIONS } from "@/db/schema";
 import { deleteBodyEntry, saveBodyEntry } from "@/lib/body/repo";
-import { createRecipeFromMcp, createRecipeShape } from "./recipes";
+import { createRecipeFromMcp, createRecipeShape, updateRecipeFromMcp, updateRecipeShape } from "./recipes";
 import { createPlanFromMcp, createPlanShape, setMealShape, setPlannedMeal, shoppingListView } from "./planning";
 import { addStockFromMcp, addStockShape, removeStockFromMcp, stockView, updateStockFromMcp, updateStockShape } from "./stock";
 import { bodyEntryView, bodyLogView, logEntryView, mealLogView, plannedMeals, recipeView, searchRecipes, targetsView } from "./data";
 
-export const SERVER_INFO = { name: "tesmenus", version: "1.4.0" };
+export const SERVER_INFO = { name: "tesmenus", version: "1.5.0" };
 
 const INSTRUCTIONS = `Tes menus : planning de repas, recettes et journal alimentaire de l'utilisateur.
 Dates au format YYYY-MM-DD, fuseau Europe/Paris ; sans date, c'est aujourd'hui (${"<today>"}).
 Pour « qu'est-ce que je mange ce soir » : get_planned_meals, puis get_recipe avec servings=1 (une portion pour une personne).
 Pour tenir le journal : log_meal avec tes estimations est_kcal, est_protein_g, est_carbs_g (glucides) et est_fat_g (lipides). Pour un bilan : get_meal_log + get_nutrition_targets.
 Planning : create_meal_plan crée un planning (tirage automatique de l'app, repas choisis, ou les deux), set_planned_meal change un repas, get_shopping_list donne les courses d'une période.
-Pour ajouter une recette à la bibliothèque du foyer : create_recipe (vérifie d'abord avec search_recipes qu'elle n'existe pas).
+Pour ajouter une recette à la bibliothèque du foyer : create_recipe (vérifie d'abord avec search_recipes qu'elle n'existe pas). Pour corriger ou adapter une recette existante : get_recipe avec include_steps, puis update_recipe (seulement à la demande de l'utilisateur).
 Poids et mensurations : log_body_measurement pour noter, get_body_measurements pour suivre la tendance (moyenne 7 jours, rythme par semaine, évolution du tour de taille).
 Stock du foyer (frigo, congélateur, placards) : get_stock pour voir ce qui est périmé ou à manger vite, add_stock_items après les courses, remove_stock_items quand c'est fini ou jeté. Pour « qu'est-ce que je cuisine avec ce que j'ai », croiser get_stock et search_recipes en priorisant ce qui périme bientôt.
 N'appelle set_nutrition_targets que si l'utilisateur le demande explicitement.`;
@@ -180,13 +180,32 @@ export function createMcpServer(owner: Owner): McpServer {
         "Ajoute une recette à la bibliothèque du foyer (visible et modifiable dans l'app, utilisable par le planning et la liste de courses). " +
         "Quantités pour `servings` portions, une ligne par ingrédient avec { amount, unit, name }. " +
         "Les tags (viande, poisson, végé…) servent à l'alternance du planning. " +
-        "Ne crée que si l'utilisateur le demande ; ne modifie ni ne supprime les recettes existantes. Renvoie la recette créée.",
+        "Ne crée que si l'utilisateur le demande ; pour changer une recette existante, utiliser update_recipe. Renvoie la recette créée.",
       inputSchema: createRecipeShape,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     (a) =>
       run(() => {
         const id = createRecipeFromMcp(owner, a);
+        return recipeView(owner, id, undefined, true)!;
+      }),
+  );
+
+  server.registerTool(
+    "update_recipe",
+    {
+      title: "Modifier une recette",
+      description:
+        "Modifie une recette existante du foyer. Seuls les champs fournis changent ; null efface un champ facultatif. " +
+        "`ingredients` et `steps` remplacent la liste entière : lire d'abord la recette avec get_recipe (include_steps: true, sans servings) " +
+        "et renvoyer la liste complète corrigée. Les quantités s'entendent pour `servings` portions (portions actuelles si non fourni). " +
+        "Ne modifie que si l'utilisateur le demande. Renvoie la recette à jour.",
+      inputSchema: updateRecipeShape,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    (a) =>
+      run(() => {
+        const id = updateRecipeFromMcp(owner, a);
         return recipeView(owner, id, undefined, true)!;
       }),
   );
